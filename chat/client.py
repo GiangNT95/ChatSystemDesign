@@ -1,10 +1,10 @@
-"""Client SDK — một nửa của Delivery Guarantee nằm ở đây.
+"""Client SDK: half of the delivery guarantee lives here.
 
-  * Outbox: tin chưa được ack thì giữ lại, reconnect là gửi lại (cùng client_msg_id)
-  * Reconnect: exponential backoff + jitter (tránh "thundering herd" khi 1 gateway sập)
-  * Ordering: lưu tin theo seq, hiển thị sort theo seq, dedupe theo (conv, seq)
-  * Gap detection: nhận seq=7 mà mới có tới 5 -> chủ động sync(after=5)
-  * Receipts: ack Delivered luỹ tiến + gom (debounce) -> 1 frame thay cho N tin
+  * Outbox: unacked messages are kept and resent on reconnect (same client_msg_id)
+  * Reconnect: exponential backoff + jitter (avoids a "thundering herd" when a gateway dies)
+  * Ordering: store messages by seq, display sorted by seq, dedupe by (conv, seq)
+  * Gap detection: got seq=7 but only have up to 5 -> proactively sync(after=5)
+  * Receipts: cumulative Delivered acks, batched (debounced) -> 1 frame instead of N
 """
 from __future__ import annotations
 
@@ -24,12 +24,12 @@ ACK_DEBOUNCE = 0.05
 class ChatClient:
     def __init__(self, user_id: str, urls: list[str], on_event=None, auto_read: bool = False):
         self.user = user_id
-        self._urls = itertools.cycle(urls)  # giả lập load balancer
+        self._urls = itertools.cycle(urls)  # simulates a load balancer
         self.on_event = on_event or (lambda c, ev: None)
-        self.auto_read = auto_read          # True = đang mở màn hình chat
+        self.auto_read = auto_read          # True = the chat screen is open
 
         self.messages: dict[str, dict[int, dict]] = defaultdict(dict)  # conv -> seq -> msg
-        self.cursor: dict[str, int] = {}                                # conv -> max seq đã có
+        self.cursor: dict[str, int] = {}                                # conv -> highest seq we have
         self.receipts: dict[str, dict[str, dict]] = defaultdict(dict)   # conv -> user -> {delivered, read}
         self.outbox: dict[str, dict] = {}                               # client_msg_id -> frame
 
@@ -63,7 +63,7 @@ class ChatClient:
                     await ws.send(json.dumps({
                         "type": "hello", "user_id": self.user, "cursors": self.cursor,
                     }))
-                    for frame in list(self.outbox.values()):  # gửi lại tin chưa được ack
+                    for frame in list(self.outbox.values()):  # resend unacked messages
                         await ws.send(json.dumps(frame))
                     async for raw in ws:
                         await self._handle(json.loads(raw))
@@ -83,8 +83,8 @@ class ChatClient:
         cmid = uuid.uuid4().hex
         frame = {"type": "send", "client_msg_id": cmid, "text": text}
         frame.update({"to": to} if to else {"conv_id": conv_id})
-        self.outbox[cmid] = frame  # lưu outbox TRƯỚC khi gửi
-        await self._raw(frame)     # offline thì thôi, reconnect sẽ gửi lại
+        self.outbox[cmid] = frame  # put it in the outbox BEFORE sending
+        await self._raw(frame)     # if offline, fine: it is resent on reconnect
         return cmid
 
     async def mark_read(self, conv_id: str):
@@ -106,7 +106,7 @@ class ChatClient:
     def _store(self, m: dict) -> bool:
         conv, seq = m["conv_id"], m["seq"]
         if seq in self.messages[conv]:
-            return False  # trùng (at-least-once) -> bỏ qua
+            return False  # duplicate (at-least-once) -> ignore
         self.messages[conv][seq] = m
         return True
 
@@ -114,7 +114,7 @@ class ChatClient:
         t = ev["type"]
         conv = ev.get("conv_id")
         if t in ("ack", "message", "group_created") and conv not in self.receipts:
-            # Conv mới thấy lần đầu: sync để biết đủ thành viên + receipt của họ
+            # First time we see this conv: sync to learn all members and their receipts
             self.receipts[conv] = {}
             await self._raw({"type": "sync", "conv_id": conv, "after": self.cursor.get(conv, 0)})
         if t == "welcome":
@@ -128,7 +128,7 @@ class ChatClient:
             conv, seq = ev["conv_id"], ev["seq"]
             last = self.cursor.get(conv, 0)
             if self._store(ev):
-                if seq > last + 1:  # thiếu tin ở giữa -> lấp gap
+                if seq > last + 1:  # something is missing in between -> fill the gap
                     await self._raw({"type": "sync", "conv_id": conv, "after": last})
                 self._advance(conv, seq)
                 if ev["sender"] != self.user:
@@ -153,7 +153,7 @@ class ChatClient:
         self.cursor[conv] = max(self.cursor.get(conv, 0), seq)
 
     def _schedule_ack(self, conv: str):
-        """Gom ack: 100 tin đến trong 50ms -> 1 frame 'delivered seq=max'."""
+        """Batch acks: 100 messages arriving within 50ms -> 1 frame 'delivered seq=max'."""
         self._dirty_acks.add(conv)
         if self._ack_task is None or self._ack_task.done():
             self._ack_task = asyncio.create_task(self._flush_acks())
@@ -170,8 +170,8 @@ class ChatClient:
         return [self.messages[conv][s] for s in sorted(self.messages[conv])]
 
     def status(self, conv: str, seq: int) -> str:
-        """Trạng thái tin của MÌNH: sent ✓ / delivered ✓✓ / read (xanh).
-        Group: chỉ 'delivered' khi TẤT CẢ thành viên khác đã nhận (min watermark)."""
+        """Status of MY message: sent ✓ / delivered ✓✓ / read (blue).
+        Group: 'delivered' only once ALL other members have received it (min watermark)."""
         others = [r for u, r in self.receipts.get(conv, {}).items() if u != self.user]
         if others and min(r["read"] for r in others) >= seq:
             return "read"

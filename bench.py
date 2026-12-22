@@ -1,13 +1,14 @@
-"""Load test: N kết nối đồng thời chia đều 2 gateway, bắn tin với TỐC ĐỘ CỐ ĐỊNH.
+"""Load test: N concurrent connections split across 2 gateways, sending at a FIXED RATE.
 
     python bench.py --users 1000 --rate 100,200,400,800 --seconds 5
 
-Open-loop: tin được gửi theo lịch cố định, KHÔNG chờ hệ thống trả lời
-(giống user thật: họ không đợi server rảnh mới bấm gửi). Khi rate vượt
-capacity, hàng đợi phình ra và latency tăng vọt -> đó là "điểm gãy".
+Open-loop: messages are sent on a fixed schedule WITHOUT waiting for the system
+to respond (like real users: they don't wait for the server to be idle before
+hitting send). When the rate exceeds capacity, queues grow and latency spikes:
+that's the "knee".
 
-Mỗi user i nhắn cho user i^1 (cặp 0-1, 2-3, ...), gateway gán theo i%2
--> mọi tin đều đi chéo gateway qua Pub/Sub.
+User i messages user i^1 (pairs 0-1, 2-3, ...) and gateways are assigned by i%2
+-> every message crosses gateways via Pub/Sub.
 """
 import argparse
 import asyncio
@@ -31,7 +32,7 @@ async def run_rate(clients, rate: int, seconds: float, latencies: list):
     t0 = time.perf_counter()
     sent = 0
     while sent < total:
-        # Token bucket: timer Windows ~15ms nên mỗi tick gửi bù đủ số tin đến hạn
+        # Token bucket: the Windows timer is ~15ms, so each tick catches up on every message due
         due = min(total, int((time.perf_counter() - t0) * rate) + 1)
         while sent < due:
             i = sent % len(clients)
@@ -68,7 +69,7 @@ async def main(n_users: int, rates: list[int], seconds: float):
 
     for r in rates:
         await run_rate(clients, r, seconds, latencies)
-        await asyncio.sleep(1)  # cho hàng đợi xả hết
+        await asyncio.sleep(1)  # let the queues drain
 
     await asyncio.gather(*(c.close() for c in clients))
     for g in gws:

@@ -1,4 +1,4 @@
-"""Chạy 1 gateway độc lập (nhiều terminal = nhiều gateway). Cần Redis thật.
+"""Run a standalone gateway (several terminals = several gateways). Requires a real Redis.
 
     docker run -d -p 6379:6379 redis:7
     python run_gateway.py --id gw-A --port 8765 --redis redis://localhost:6379/0

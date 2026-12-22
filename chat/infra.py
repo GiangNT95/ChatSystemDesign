@@ -1,7 +1,7 @@
-"""Tạo Redis client: Redis thật nếu có REDIS_URL, không thì fakeredis (in-process).
+"""Create a Redis client: real Redis if REDIS_URL is set, otherwise fakeredis (in-process).
 
-fakeredis chỉ chia sẻ được giữa các gateway chạy TRONG CÙNG 1 process (demo/bench).
-Muốn chạy gateway ở nhiều process/máy thì cần Redis thật:
+fakeredis can only be shared by gateways running IN THE SAME process (demo/bench).
+To run gateways in multiple processes/machines you need a real Redis:
     docker run -p 6379:6379 redis:7
     set REDIS_URL=redis://localhost:6379/0
 """

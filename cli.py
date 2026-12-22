@@ -1,13 +1,13 @@
-"""Chat client dòng lệnh.
+"""Command-line chat client.
 
     python cli.py alice ws://127.0.0.1:8765 ws://127.0.0.1:8766
 
-Lệnh:
-    @bob hello there          nhắn riêng cho bob
-    #group:team hi all        nhắn vào group
-    /group group:team bob carol   tạo group
-    /read <conv_id>           đánh dấu đã đọc
-    /show <conv_id>           xem lịch sử + trạng thái
+Commands:
+    @bob hello there              direct message to bob
+    #group:team hi all            message a group
+    /group group:team bob carol   create a group
+    /read <conv_id>               mark as read
+    /show <conv_id>               show history + status
     /quit
 """
 import asyncio

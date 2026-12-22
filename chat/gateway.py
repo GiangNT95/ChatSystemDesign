@@ -1,10 +1,10 @@
-"""WebSocket Gateway — tầng STATEFUL duy nhất của hệ thống.
+"""WebSocket Gateway: the only STATEFUL layer in the system.
 
-Nhiệm vụ: giữ kết nối lâu dài với client, nhận/gửi frame, và KHÔNG làm gì nặng.
-Mỗi gateway:
-  * subscribe đúng 1 kênh Redis  gw:{gateway_id}
-  * ghi vào Redis "user X đang ở gateway này" (conns:{user}) + refresh định kỳ
-  * xử lý frame của mỗi connection TUẦN TỰ -> giữ đúng thứ tự gửi của 1 client
+Job: hold long-lived connections to clients, receive/send frames, and do NOTHING heavy.
+Each gateway:
+  * subscribes to exactly 1 Redis channel  gw:{gateway_id}
+  * records in Redis "user X is on this gateway" (conns:{user}) and refreshes it periodically
+  * processes each connection's frames SEQUENTIALLY -> preserves one client's send order
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from .storage import MessageStore
 
 log = logging.getLogger("chat.gateway")
 
-SEND_TIMEOUT = 5.0         # client chậm quá -> cắt (backpressure, bảo vệ RAM gateway)
+SEND_TIMEOUT = 5.0         # client too slow -> disconnect (backpressure, protects gateway RAM)
 PRESENCE_REFRESH = 10.0
 
 
@@ -47,14 +47,14 @@ class Gateway:
         ]
         self._server = await serve(
             self._handler, self.host, self.port,
-            ping_interval=20, ping_timeout=20,   # heartbeat: phát hiện kết nối chết
-            max_size=64 * 1024,                  # chặn frame quá lớn
-            max_queue=32,                        # backpressure khi đọc
+            ping_interval=20, ping_timeout=20,   # heartbeat: detect dead connections
+            max_size=64 * 1024,                  # reject oversized frames
+            max_queue=32,                        # backpressure on reads
         )
         log.info("[%s] listening on ws://%s:%d", self.gw_id, self.host, self.port)
 
     async def stop(self, crash: bool = False):
-        """crash=True mô phỏng gateway chết đột ngột: không dọn registry trong Redis."""
+        """crash=True simulates a sudden gateway death: the Redis registry is not cleaned up."""
         self._crashed = crash
         for t in self._tasks:
             t.cancel()
@@ -71,15 +71,15 @@ class Gateway:
     async def _handler(self, ws):
         try:
             hello = json.loads(await asyncio.wait_for(ws.recv(), 10))
-            user = hello["user_id"]  # production: verify JWT/session token ở đây
+            user = hello["user_id"]  # production: verify a JWT/session token here
             assert hello.get("type") == "hello" and isinstance(user, str) and user
         except Exception:
             await ws.close(1008, "hello required")
             return
 
         conn_id = uuid.uuid4().hex[:12]
-        # Đăng ký TRƯỚC rồi mới sync: tin đến trong lúc sync có thể bị nhận 2 lần
-        # (client tự dedupe theo seq) nhưng KHÔNG bao giờ bị lọt -> at-least-once.
+        # Register FIRST, then sync: a message arriving during sync may be received twice
+        # (the client dedupes by seq) but is NEVER missed -> at-least-once.
         self.local[user][conn_id] = ws
         await self.router.register(user, conn_id, self.gw_id)
         log.info("[%s] %s connected (%s)", self.gw_id, user, conn_id)
@@ -98,18 +98,18 @@ class Gateway:
             self.local[user].pop(conn_id, None)
             if not self.local[user]:
                 del self.local[user]
-            if not self._crashed:  # process chết thật thì không kịp chạy dòng này
+            if not self._crashed:  # a process that really died wouldn't get to run this
                 try:
                     await self.router.unregister(user, conn_id)
                 except Exception:
-                    pass  # Redis lỗi: TTL sẽ tự dọn
+                    pass  # Redis error: the TTL will clean it up
             log.info("[%s] %s disconnected (%s)", self.gw_id, user, conn_id)
 
     async def _dispatch(self, user: str, conn_id: str, ws, m: dict):
         t = m.get("type")
         if t == "send":
             ack, msg, members = await self.service.send(user, m)
-            await self._send(ws, ack)  # sender thấy "✓ sent" ngay khi đã lưu DB
+            await self._send(ws, ack)  # the sender sees "✓ sent" as soon as it's in the DB
             if msg:
                 await self.service.fanout(msg, members, exclude_conn=conn_id)
         elif t in ("delivered", "read"):
@@ -142,8 +142,8 @@ class Gateway:
                     for cid, ws in list(self.local.get(u, {}).items())
                     if cid != data.get("exclude_conn")
                 ]
-                # Không có ws nào nghĩa là registry cũ (user đã chuyển gateway) -> bỏ qua,
-                # client sẽ phát hiện gap theo seq và tự sync.
+                # No matching ws means a stale registry entry (the user moved gateways) -> skip;
+                # the client will notice the seq gap and sync on its own.
                 await asyncio.gather(
                     *(self._send(ws, data["event"]) for ws in targets),
                     return_exceptions=True,

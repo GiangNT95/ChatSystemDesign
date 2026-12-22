@@ -1,8 +1,8 @@
-"""Business logic (stateless) + định tuyến tin nhắn giữa các gateway.
+"""Business logic (stateless) + message routing between gateways.
 
-Gateway giữ kết nối (stateful). Service này KHÔNG giữ state gì trong RAM:
-mọi state nằm ở Redis (routing, counter, dedup) và DB (message, receipt).
-=> có thể chạy bao nhiêu instance tuỳ ý, scale ngang thoải mái.
+Gateways hold the connections (stateful). This service keeps NO state in memory:
+all state lives in Redis (routing, counters, dedup) and the DB (messages, receipts).
+=> you can run as many instances as you like and scale horizontally.
 """
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from .storage import MessageStore, SeqConflict
 
 log = logging.getLogger("chat.service")
 
-PRESENCE_TTL = 30          # giây; gateway refresh mỗi 10s
-DEDUP_TTL = 24 * 3600      # cửa sổ chống trùng ở tầng cache
+PRESENCE_TTL = 30          # seconds; gateways refresh every 10s
+DEDUP_TTL = 24 * 3600      # dedup window at the cache layer
 MAX_BODY = 4096
 SYNC_PAGE = 200
 
@@ -27,7 +27,7 @@ class ChatError(Exception):
 
 
 def dm_id(a: str, b: str) -> str:
-    """ID cuộc chat 1-1 tất định: alice+bob và bob+alice ra cùng 1 conv."""
+    """Deterministic 1-1 conversation id: alice+bob and bob+alice map to the same conv."""
     x, y = sorted((a, b))
     return f"dm:{x}:{y}"
 
@@ -36,13 +36,13 @@ class Router:
     """Connection registry + Pub/Sub.
 
     Redis:
-        conns:{user}  HASH  conn_id -> gateway_id   (TTL, hỗ trợ nhiều thiết bị)
-        gw:{gateway}  CHANNEL mà mỗi gateway subscribe
+        conns:{user}  HASH  conn_id -> gateway_id   (with TTL; supports multiple devices)
+        gw:{gateway}  CHANNEL that each gateway subscribes to
 
-    Vì sao publish theo kênh của GATEWAY chứ không phải kênh của USER?
-    -> Với 10M user online, mỗi gateway phải SUBSCRIBE ~50K kênh; còn theo
-       gateway thì chỉ 1 kênh/gateway, và tin cho nhiều user cùng gateway
-       được gộp thành 1 lần publish.
+    Why publish to a GATEWAY channel instead of a per-USER channel?
+    -> With 10M users online, each gateway would have to SUBSCRIBE to ~50K channels;
+       per gateway it's 1 channel each, and a message for several users on the same
+       gateway is batched into a single publish.
     """
 
     def __init__(self, redis):
@@ -58,7 +58,7 @@ class Router:
         await self.r.hdel(f"conns:{user}", conn_id)
 
     async def refresh(self, entries: list[tuple[str, str, str]]):
-        """Heartbeat phía server: gom cả nghìn user vào 1 round-trip (pipeline)."""
+        """Server-side heartbeat: batch thousands of users into 1 round-trip (pipeline)."""
         if not entries:
             return
         async with self.r.pipeline(transaction=False) as p:
@@ -68,10 +68,10 @@ class Router:
             await p.execute()
 
     async def deliver(self, users: list[str], event: dict, exclude_conn: str | None = None):
-        """Đẩy event tới các user đang online. Trả về danh sách user offline.
+        """Push an event to online users. Returns the list of offline users.
 
-        Redis Pub/Sub là AT-MOST-ONCE: gateway chết / mạng chập chờn -> tin mất.
-        Điều đó chấp nhận được vì tin đã nằm trong DB, client sẽ sync lại.
+        Redis Pub/Sub is AT-MOST-ONCE: a dead gateway or flaky network -> the message is lost.
+        That's acceptable because the message is already in the DB; the client will sync it.
         """
         async with self.r.pipeline(transaction=False) as p:
             for u in users:
@@ -110,13 +110,13 @@ class ChatService:
 
     # -------------------------------------------------------------------- send
     async def send(self, sender: str, p: dict) -> tuple[dict, dict | None, list[str]]:
-        """Write path. Trả về (ack, message_to_fanout | None, members).
+        """Write path. Returns (ack, message_to_fanout | None, members).
 
-        1. Validate + idempotency check (Redis, nhanh)
-        2. Cấp seq theo conversation (Redis INCR, atomic)  -> THỨ TỰ
-        3. Ghi DB (UNIQUE(sender, client_msg_id) chặn trùng lần 2) -> BỀN VỮNG
-        4. Ack cho sender  (chỉ sau khi đã ghi DB!)
-        5. Fan-out qua Pub/Sub (gateway gọi sau khi gửi ack)
+        1. Validate + idempotency check (Redis, fast)
+        2. Allocate a per-conversation seq (Redis INCR, atomic)  -> ORDERING
+        3. Write to the DB (UNIQUE(sender, client_msg_id) is the second dedup guard) -> DURABILITY
+        4. Ack the sender (only after the DB write!)
+        5. Fan out via Pub/Sub (the gateway calls this after sending the ack)
         """
         body = p.get("text", "")
         cmid = p.get("client_msg_id")
@@ -125,7 +125,7 @@ class ChatService:
 
         conv_id = dm_id(sender, p["to"]) if p.get("to") else (p.get("conv_id") or "")
         members = await self.store.members(conv_id)
-        if not members and p.get("to"):  # DM đầu tiên: tạo conv (chỉ 1 lần, không phải mỗi tin)
+        if not members and p.get("to"):  # first DM: create the conv (once, not on every message)
             await self.store.ensure_conversation(conv_id, "dm", [sender, p["to"]])
             members = await self.store.members(conv_id)
         if sender not in members:
@@ -133,7 +133,7 @@ class ChatService:
 
         dedup_key = f"dedup:{sender}:{cmid}"
         cached = await self.r.get(dedup_key)
-        if cached:  # client retry vì mất ack -> trả lại đúng ack cũ, không tạo tin mới
+        if cached:  # client retry after a lost ack -> return the same ack, no new message
             return {"type": "ack", "duplicate": True, **json.loads(cached)}, None, members
 
         msg = {
@@ -142,7 +142,7 @@ class ChatService:
             "sender": sender,
             "client_msg_id": cmid,
             "body": body,
-            "created_at": time.time(),  # chỉ để hiển thị; thứ tự dựa vào seq
+            "created_at": time.time(),  # display only; ordering relies on seq
         }
         for _ in range(3):
             msg["seq"] = await self.r.incr(f"seq:{conv_id}")
@@ -150,7 +150,7 @@ class ChatService:
                 saved, dup = await self.store.insert_message(msg)
                 break
             except SeqConflict:
-                # Redis mất counter (restart không bật AOF...) -> đẩy counter vượt DB.
+                # Redis lost the counter (restarted without AOF...) -> push the counter past the DB.
                 top = await self.store.max_seq(conv_id)
                 await self.r.incrby(f"seq:{conv_id}", top)
                 log.warning("seq conflict on %s, reseeded counter above %d", conv_id, top)
@@ -163,15 +163,15 @@ class ChatService:
         return ack, (None if dup else saved), members
 
     async def fanout(self, msg: dict, members: list[str], exclude_conn: str | None):
-        # Gửi cả cho chính sender (các thiết bị khác của họ), trừ connection gốc.
+        # Also send to the sender (their other devices), except the originating connection.
         offline = await self.router.deliver(members, {"type": "message", **msg}, exclude_conn)
         for u in offline:
             if u != msg["sender"]:
-                self.push(u, msg)  # APNs/FCM ở production; tin vẫn chờ trong DB
+                self.push(u, msg)  # APNs/FCM in production; the message still waits in the DB
 
     # ---------------------------------------------------------------- receipts
     async def mark(self, user: str, conv_id: str, seq: int, kind: str):
-        """Delivered/Read là watermark luỹ tiến: 'tôi đã nhận/đọc mọi tin <= seq'."""
+        """Delivered/Read are cumulative watermarks: 'I have received/read every message <= seq'."""
         if kind not in ("delivered", "read"):
             raise ChatError("bad receipt kind")
         res = await self.store.advance_receipt(conv_id, user, kind, int(seq))
@@ -179,7 +179,7 @@ class ChatService:
             raise ChatError("not a member")
         delivered, read, changed = res
         if not changed:
-            return  # ack trùng/cũ -> không làm ồn hệ thống
+            return  # duplicate/stale ack -> don't add noise to the system
         others = [m for m in await self.store.members(conv_id) if m != user]
         await self.router.deliver(others, {
             "type": "receipt", "conv_id": conv_id, "user": user,
@@ -198,10 +198,11 @@ class ChatService:
         }
 
     async def initial_sync(self, user: str, cursors: dict[str, int]) -> list[dict]:
-        """Khi (re)connect: trả mọi tin user chưa có -> đây là cách tin 'offline' tới tay.
+        """On (re)connect: return every message the user doesn't have yet.
+        This is how 'offline' messages reach the user.
 
-        Cursor ưu tiên lấy từ client (client biết chính xác nó có gì, hỗ trợ đa thiết bị);
-        nếu không có thì dùng delivered watermark trên server.
+        Cursors from the client take priority (the client knows exactly what it has,
+        which supports multiple devices); otherwise use the server's delivered watermark.
         """
         events = []
         for c in await self.store.conversations_of(user):

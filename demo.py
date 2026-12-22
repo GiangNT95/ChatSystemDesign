@@ -1,14 +1,14 @@
-"""Demo end-to-end: 2 gateway + Redis (fakeredis) + SQLite, chạy trong 1 process.
+"""End-to-end demo: 2 gateways + Redis (fakeredis) + SQLite, all in one process.
 
     python demo.py
 
-Kịch bản:
-  1. Alice (gw-A) nhắn Bob (gw-B)       -> định tuyến chéo gateway qua Pub/Sub
-  2. Delivered ✓✓ / Read                -> receipt watermark
-  3. Bob offline, Alice nhắn 3 tin      -> lưu DB + push notification, Bob online lại thì sync
-  4. Client retry cùng client_msg_id    -> idempotency, không bị trùng tin
-  5. Gateway B sập khi Bob đang online  -> Bob tự reconnect sang gw-A, không mất tin
-  6. Group chat (Carol offline)         -> fan-out nhóm, status theo min watermark
+Scenarios:
+  1. Alice (gw-A) messages Bob (gw-B)     -> cross-gateway routing via Pub/Sub
+  2. Delivered ✓✓ / Read                  -> receipt watermarks
+  3. Bob offline, Alice sends 3 messages  -> stored in DB + push notification, synced when Bob returns
+  4. Client retries the same client_msg_id -> idempotency, no duplicate messages
+  5. Gateway B crashes while Bob is online -> Bob reconnects to gw-A, no messages lost
+  6. Group chat (Carol offline)           -> group fan-out, status from the min watermark
 """
 import asyncio
 import json
@@ -54,7 +54,7 @@ async def main():
     await gw_b.start()
 
     alice = ChatClient("alice", [A]).start()
-    bob = ChatClient("bob", [B, A]).start()  # LB: lần đầu vào B, lần sau vào A
+    bob = ChatClient("bob", [B, A]).start()  # LB: first connection goes to B, the next to A
     await alice.connected.wait()
     await bob.connected.wait()
 
@@ -81,7 +81,7 @@ async def main():
     show(alice, DM)
     print("   -> Bob comes back online (new client, cursor from previous session)")
     bob2 = ChatClient("bob", [A])
-    bob2.cursor = dict(bob.cursor)  # client thật lưu cursor vào local DB (SQLite trên máy)
+    bob2.cursor = dict(bob.cursor)  # a real client persists cursors in a local DB (SQLite on the device)
     bob2.messages = bob.messages
     bob2.start()
     await wait_for(lambda: len(bob2.messages[DM]) == 4)
@@ -112,7 +112,7 @@ async def main():
     bob3.start()
     await bob3.connected.wait()
     print(f"   bob is on {bob3.gateway}")
-    await gw_b.stop(crash=True)  # registry trong Redis vẫn trỏ về gw-B (stale)
+    await gw_b.stop(crash=True)  # the Redis registry still points at gw-B (stale)
     await alice.send("sent while gw-B is down", to="bob")
     await wait_for(lambda: bob3.connected.is_set() and bob3.gateway == "gw-A")
     print(f"   bob reconnected to {bob3.gateway} (backoff + jitter)")
